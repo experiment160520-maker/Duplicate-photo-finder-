@@ -275,7 +275,31 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   prefs = getSharedPreferences("dupe", MODE_PRIVATE)
-                  render(false)
+                  val old = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      try { prefs.edit().putString("crash", android.util.Log.getStackTraceString(e)).commit() } catch (x: Throwable) {}
+                      if (old != null) old.uncaughtException(t, e)
+                  }
+                  val crash = prefs.getString("crash", null)
+                  if (crash != null) { showCrash(crash); return }
+                  try { render(false) } catch (e: Throwable) { showCrash(android.util.Log.getStackTraceString(e)) }
+              }
+
+              private fun showCrash(trace: String) {
+                  prefs.edit().remove("crash").commit()
+                  val col = vbox()
+                  col.setPadding(dp(16), dp(32), dp(16), dp(16))
+                  col.addView(txt("Dupe Finder hit a problem", 20f, Color.BLACK, true))
+                  col.addView(txt("Please screenshot this and send it to Claude. Close and reopen the app afterwards.", 14f, Color.DKGRAY, false))
+                  val t = TextView(this)
+                  t.text = trace.take(1800)
+                  t.textSize = 11f
+                  t.setTextColor(Color.BLACK)
+                  col.addView(t)
+                  val sc = ScrollView(this)
+                  sc.setBackgroundColor(Color.WHITE)
+                  sc.addView(col)
+                  setContentView(sc)
               }
               override fun onConfigurationChanged(newConfig: Configuration) {
                   super.onConfigurationChanged(newConfig)
@@ -292,11 +316,6 @@ jobs:
                   ac = if (h < 0) th.ac else hsv(h)
                   window.statusBarColor = th.bg
                   window.navigationBarColor = th.bg
-                  val ctl = window.insetsController
-                  if (ctl != null) {
-                      val m = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                      ctl.setSystemBarsAppearance(if (th.dark) 0 else m, m)
-                  }
                   if (prefs.getBoolean("secure", false)) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                   else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                   val y = if (keep) (sv?.scrollY ?: 0) else 0
@@ -315,6 +334,13 @@ jobs:
                       else -> results(col)
                   }
                   setContentView(s)
+                  try {
+                      val ctl = window.insetsController
+                      if (ctl != null) {
+                          val m = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                          ctl.setSystemBarsAppearance(if (th.dark) 0 else m, m)
+                      }
+                  } catch (e: Throwable) {}
                   s.post { s.scrollTo(0, y) }
               }
 
@@ -429,6 +455,7 @@ jobs:
                   swRow(c, "Exact copies only (fastest)", "exact", false, null)
                   swRow(c, "Find shared footage in videos (slower)", "shared", false, null)
                   chips(c, "Video detail", "vstep", listOf("Fast", "Normal", "Detailed"), listOf(4, 2, 1), 2, null)
+                  chips(c, "Video frame mode", "vmode", listOf("Turbo (fastest)", "Accurate (slower)"), listOf(0, 1), 0, null)
                   chips(c, "Speed", "thr", listOf("Auto", "1 thread", "2 threads", "4 threads"), listOf(0, 1, 2, 4), 0, null)
                   chips(c, "Pre-select for trash", "keep", listOf("Keep best quality", "Keep oldest", "Keep newest"), listOf(0, 1, 2), 0, null)
 
@@ -900,7 +927,7 @@ jobs:
                   return hashBmp(b, true)
               }
 
-              private fun vidFrames(m: Item, step: Int): List<Fp?>? {
+              private fun vidFrames(m: Item, step: Int, turbo: Boolean, onFrame: () -> Unit): List<Fp?>? {
                   val mr = MediaMetadataRetriever()
                   try {
                       mr.setDataSource(this, m.uri)
@@ -909,8 +936,10 @@ jobs:
                       for (k in 0 until n) {
                           if (cancel) return null
                           val t = minOf(m.dur * 1000L - 100000L, ((step / 2.0 + k * step) * 1000000.0).toLong())
-                          val bmp = mr.getScaledFrameAtTime(maxOf(0L, t), MediaMetadataRetriever.OPTION_CLOSEST, 64, 64)
+                          val opt = if (turbo) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
+                          val bmp = mr.getScaledFrameAtTime(maxOf(0L, t), opt, 64, 64)
                           res.add(if (bmp == null) null else hashBmp(bmp, true))
+                          onFrame()
                       }
                       return res
                   } catch (e: Throwable) {
@@ -956,7 +985,7 @@ jobs:
                   val cand = ArrayList<Item>()
                   for (g in bySize.values) if (g.size > 1) cand.addAll(g)
                   val done = AtomicInteger(0)
-                  par(cand, 4) { m ->
+                  par(cand, 6) { m ->
                       m.sha = sha(m.uri)
                       val d = done.incrementAndGet()
                       if (d % 3 == 0) prog(d, cand.size, "Checking exact copies... $d/" + cand.size)
@@ -1032,17 +1061,22 @@ jobs:
                   if (reps.size < 2) return
                   var md = 0L
                   for (m in reps) if (m.dur > md) md = m.dur
-                  val step = maxOf(prefs.getInt("vstep", 2), Math.ceil(md / 1000.0 / 600.0).toInt())
+                  val turbo = prefs.getInt("vmode", 0) == 0
+                  val step = maxOf(prefs.getInt("vstep", 2), Math.ceil(md / 1000.0 / 300.0).toInt())
+                  var totalF = 0
+                  for (m in reps) totalF += Math.ceil(m.dur / 1000.0 / step).toInt()
+                  val tf = totalF
                   val done = AtomicInteger(0)
-                  par(reps, 3) { m ->
-                      m.fr = vidFrames(m, step)
-                      val d = done.incrementAndGet()
-                      prog(d, reps.size, "Sampling videos... $d/" + reps.size)
+                  par(reps, 6) { m ->
+                      m.fr = vidFrames(m, step, turbo) {
+                          val d = done.incrementAndGet()
+                          if (d % 4 == 0) prog(d, tf, "Reading video frames... $d/$tf")
+                      }
                   }
                   if (cancel) return
                   val ok = reps.filter { m -> (m.fr?.count { f -> f != null } ?: 0) >= 3 }
                   prog(0, 1, "Comparing " + ok.size + " videos...")
-                  val t = prefs.getInt("sens", 5)
+                  val t = prefs.getInt("sens", 5) + (if (turbo) 2 else 0)
                   for (i in ok.indices) for (j in i + 1 until ok.size) {
                       var a = ok[i]
                       var b = ok[j]
